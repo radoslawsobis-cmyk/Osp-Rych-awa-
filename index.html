@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>OSP Rychława — Śnieżki</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    body {
+      background: #0c1b2a;
+      color: #f4f8fc;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      padding: 10px;
+      gap: 10px;
+      user-select: none;
+    }
+    .topbar {
+      width: min(96vw, 840px);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: rgba(18, 34, 52, 0.92);
+      border: 1px solid rgba(154, 212, 255, 0.35);
+      border-radius: 12px;
+      padding: 8px 14px;
+      font-size: 14px;
+    }
+    .brand { font-weight: 800; color: #ffd166; letter-spacing: 0.4px; }
+    .stats { display: flex; gap: 14px; flex-wrap: wrap; font-weight: 600; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    canvas {
+      width: min(96vw, 840px);
+      height: auto;
+      aspect-ratio: 840 / 480;
+      border-radius: 14px;
+      border: 2px solid #8fd3ff;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      background: #8cc9f0;
+      touch-action: none;
+      cursor: crosshair;
+    }
+    button {
+      border: 0;
+      border-radius: 9px;
+      padding: 8px 13px;
+      font-weight: 700;
+      font-size: 13px;
+      cursor: pointer;
+      color: #fff;
+      background: #d62828;
+    }
+    button:active { transform: scale(0.97); }
+    button.blue { background: #1d6fa5; }
+    button.muted { background: #465a6e; }
+    .hint { font-size: 12px; color: #b8d3ea; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">OSP Rychława</div>
+    <div class="stats" id="hud">Punkty: 0 | Rekord: 0 | Śnieżki: 3/5 | Czas: 45s</div>
+    <div class="actions">
+      <button class="blue" id="packBtn">Lep kulkę (Spacja)</button>
+      <button class="muted" id="musicBtn">Muzyka: WŁ</button>
+      <button class="muted" id="sfxBtn">Dźwięki: WŁ</button>
+      <button id="resetBtn">Restart</button>
+    </div>
+  </div>
+
+  <canvas id="game" width="840" height="480"></canvas>
+  <div class="hint">Kliknij lub dotknij, aby rzucić śnieżką. Spacja lub przycisk „Lep kulkę” dorabia śnieżki.</div>
+
+  <script>
+    const STORAGE_KEY = "osp_rychlawa_sniezki_rekord_v1";
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+    const hudEl = document.getElementById("hud");
+    const packBtn = document.getElementById("packBtn");
+    const musicBtn = document.getElementById("musicBtn");
+    const sfxBtn = document.getElementById("sfxBtn");
+    const resetBtn = document.getElementById("resetBtn");
+
+    let bestScore = 0;
+    try { bestScore = Number(localStorage.getItem(STORAGE_KEY) || 0) || 0; } catch (_) {}
+
+    // --- Web Audio API: dźwięki + świąteczna melodia w tle ---
+    let audioCtx = null;
+    let sfxEnabled = true;
+    let musicEnabled = true;
+    let musicTimer = null;
+    let noteIndex = 0;
+
+    const JINGLE_BELLS = [
+      [659.25, 0.28], [659.25, 0.28], [659.25, 0.56],
+      [659.25, 0.28], [659.25, 0.28], [659.25, 0.56],
+      [659.25, 0.28], [783.99, 0.28], [523.25, 0.34], [587.33, 0.22], [659.25, 0.72],
+      [698.46, 0.28], [698.46, 0.28], [698.46, 0.32], [698.46, 0.24],
+      [698.46, 0.28], [659.25, 0.28], [659.25, 0.28], [659.25, 0.16], [659.25, 0.16],
+      [659.25, 0.28], [587.33, 0.28], [587.33, 0.28], [659.25, 0.28], [587.33, 0.45], [783.99, 0.65]
+    ];
+
+    function ensureAudio() {
+      if (!audioCtx) {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return null;
+        audioCtx = new Ctx();
+      }
+      if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+      return audioCtx;
+    }
+
+    function playTone(freq, duration, type = "triangle", volume = 0.08) {
+      if (!sfxEnabled) return;
+      const ctxA = ensureAudio();
+      if (!ctxA) return;
+      const now = ctxA.currentTime;
+      const osc = ctxA.createOscillator();
+      const gain = ctxA.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(volume, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+      osc.connect(gain);
+      gain.connect(ctxA.destination);
+      osc.start(now);
+      osc.stop(now + duration + 0.02);
+    }
+
+    function playMusicNote() {
+      if (!musicEnabled || !audioCtx || audioCtx.state !== "running") return;
+      const [freq, dur] = JINGLE_BELLS[noteIndex % JINGLE_BELLS.length];
+      noteIndex++;
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.032, now + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur * 0.95);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + dur);
+      musicTimer = setTimeout(playMusicNote, dur * 1000);
+    }
+
+    function startMusicOnUserGesture() {
+      ensureAudio();
+      if (musicEnabled && !musicTimer) playMusicNote();
+    }
+
+    function stopMusicTimer() {
+      if (musicTimer) { clearTimeout(musicTimer); musicTimer = null; }
+    }
+
+    // --- Stan gry ---
+    let score, balls, packProgress, timeLeft, targets, shots, particles, flakes, regenTimer, flashTimer;
+
+    function resetGame() {
+      score = 0;
+      balls = 3;
+      packProgress = 0;
+      timeLeft = 45;
+      regenTimer = 0;
+      flashTimer = 0;
+      shots = [];
+      particles = [];
+      targets = [
+        { x: 235, y: 315, r: 24, active: true, cooldown: 0, hit: 0 },
+        { x: 375, y: 325, r: 24, active: true, cooldown: 0.4, hit: 0 },
+        { x: 485, y: 325, r: 24, active: true, cooldown: 0.8, hit: 0 },
+        { x: 645, y: 315, r: 24, active: true, cooldown: 0.2, hit: 0 }
+      ];
+      if (!flakes) {
+        flakes = Array.from({ length: 65 }, () => ({
+          x: Math.random() * canvas.width,
+          y: Math.random() * canvas.height,
+          r: 1.5 + Math.random() * 2.8,
+          s: 22 + Math.random() * 38,
+          d: (Math.random() - 0.5) * 18
+        }));
+      }
+      updateHud();
+    }
+
+    function updateHud() {
+      hudEl.textContent = `Punkty: ${score} | Rekord: ${bestScore} | Śnieżki: ${balls}/5 | Czas: ${Math.ceil(timeLeft)}s`;
+    }
+
+    function packSnowball() {
+      startMusicOnUserGesture();
+      if (timeLeft <= 0 || balls >= 5) return;
+      packProgress += 0.5;
+      playTone(340 + balls * 45, 0.08, "triangle", 0.05);
+      if (packProgress >= 1) {
+        balls = Math.min(5, balls + 1);
+        packProgress = 0;
+        playTone(520, 0.12, "sine", 0.07);
+      }
+      updateHud();
+    }
+
+    function throwSnowball(tx, ty) {
+      startMusicOnUserGesture();
+      if (timeLeft <= 0) { resetGame(); return; }
+      if (balls <= 0) return;
+      balls -= 1;
+      playTone(260, 0.11, "sine", 0.07);
+      shots.push({ startX: canvas.width / 2, startY: 452, tx, ty, t: 0 });
+      updateHud();
+    }
+
+    function spawnSplash(x, y, color = "#ffffff") {
+      for (let i = 0; i < 12; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const speed = 40 + Math.random() * 120;
+        particles.push({
+          x, y,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed - 30,
+          life: 0.45 + Math.random() * 0.25,
+          color
+        });
+      }
+    }
+
+    function drawTruck(x, y, w, h, label) {
+      ctx.fillStyle = "#c9222b";
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = "#8f151c";
+      ctx.fillRect(x, y + h - 14, w, 14);
+      // Szyba
+      ctx.fillStyle = "#1b3348";
+      ctx.fillRect(x + 12, y + 14, w - 24, 34);
+      // Koguty
+      const blink = Math.floor(performance.now() / 220) % 2 === 0;
+      ctx.fillStyle = blink ? "#29a8ff" : "#88d4ff";
+      ctx.fillRect(x + w * 0.2, y - 9, w * 0.6, 9);
+      // Koła
+      ctx.fillStyle = "#181c22";
+      ctx.beginPath();
+      ctx.arc(x + 28, y + h, 17, 0, Math.PI * 2);
+      ctx.arc(x + w - 28, y + h, 17, 0, Math.PI * 2);
+      ctx.fill();
+      // Napis
+      ctx.fillStyle = "#fff";
+      ctx.font = "bold 11px system-ui";
+      ctx.textAlign = "center";
+      ctx.fillText(label, x + w / 2, y + h - 22);
+      ctx.textAlign = "left";
+    }
+
+    function drawScene() {
+      // Niebo
+      const sky = ctx.createLinearGradient(0, 0, 0, 290);
+      sky.addColorStop(0, "#5ba9df");
+      sky.addColorStop(1, "#cbe9ff");
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, canvas.width, 290);
+
+      // Plac i śnieg
+      ctx.fillStyle = "#e8f4fc";
+      ctx.fillRect(0, 285, canvas.width, 195);
+
+      // Remiza
+      ctx.fillStyle = "#69382c";
+      ctx.fillRect(150, 115, 540, 175);
+      ctx.fillStyle = "#4d271e";
+      ctx.fillRect(142, 105, 556, 16);
+      ctx.fillStyle = "#ffd166";
+      ctx.font = "900 26px system-ui";
+      ctx.textAlign = "center";
+      ctx.fillText("OSP Rychława", 420, 152);
+      ctx.textAlign = "left";
+
+      // Wozy strażackie
+      drawTruck(55, 200, 150, 92, "STRAŻ");
+      drawTruck(635, 205, 145, 88, "OSP");
+
+      // Pachołki
+      for (const px of [215, 615]) {
+        ctx.fillStyle = "#f77f00";
+        ctx.beginPath();
+        ctx.moveTo(px, 345);
+        ctx.lineTo(px + 11, 315);
+        ctx.lineTo(px + 22, 345);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Cele (strażacy)
+      for (const t of targets) {
+        if (!t.active) continue;
+        ctx.fillStyle = t.hit > 0 ? "#ffe066" : "#1f3a2c";
+        ctx.fillRect(t.x - 16, t.y - 6, 32, 42);
+        ctx.fillStyle = "#f2c6a0";
+        ctx.beginPath();
+        ctx.arc(t.x, t.y - 18, 13, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#ffd166";
+        ctx.fillRect(t.x - 15, t.y - 31, 30, 8);
+      }
+
+      // Lecące śnieżki
+      for (const s of shots) {
+        const p = Math.min(1, s.t);
+        const x = s.startX * (1 - p) + s.tx * p;
+        const y = s.startY * (1 - p) + s.ty * p - Math.sin(p * Math.PI) * 110;
+        const r = 13 - p * 5;
+        ctx.fillStyle = "#ffffff";
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Cząsteczki
+      for (const pt of particles) {
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Padający śnieg
+      ctx.fillStyle = "rgba(255,255,255,0.85)";
+      for (const f of flakes) {
+        ctx.beginPath();
+        ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      if (flashTimer > 0) {
+        ctx.fillStyle = `rgba(255,255,255,${flashTimer * 0.45})`;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+
+      if (timeLeft <= 0) {
+        ctx.fillStyle = "rgba(10, 22, 36, 0.78)";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#ffd166";
+        ctx.font = "900 36px system-ui";
+        ctx.textAlign = "center";
+        ctx.fillText("KONIEC RUNDY — OSP Rychława", canvas.width / 2, 205);
+        ctx.fillStyle = "#fff";
+        ctx.font = "700 22px system-ui";
+        ctx.fillText(`Wynik: ${score}  |  Rekord: ${bestScore}`, canvas.width / 2, 250);
+        ctx.font = "600 16px system-ui";
+        ctx.fillText("Kliknij planszę lub „Restart”, aby zagrać ponownie", canvas.width / 2, 290);
+        ctx.textAlign = "left";
+      }
+    }
+
+    canvas.addEventListener("pointerdown", (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const tx = (e.clientX - rect.left) * (canvas.width / rect.width);
+      const ty = (e.clientY - rect.top) * (canvas.height / rect.height);
+      throwSnowball(tx, ty);
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "Space") { e.preventDefault(); packSnowball(); }
+    });
+
+    packBtn.addEventListener("click", packSnowball);
+    resetBtn.addEventListener("click", () => { startMusicOnUserGesture(); resetGame(); });
+
+    musicBtn.addEventListener("click", () => {
+      musicEnabled = !musicEnabled;
+      musicBtn.textContent = `Muzyka: ${musicEnabled ? "WŁ" : "WYŁ"}`;
+      stopMusicTimer();
+      if (musicEnabled) startMusicOnUserGesture();
+    });
+
+    sfxBtn.addEventListener("click", () => {
+      sfxEnabled = !sfxEnabled;
+      sfxBtn.textContent = `Dźwięki: ${sfxEnabled ? "WŁ" : "WYŁ"}`;
+    });
+
+    let last = performance.now();
+    function loop(now) {
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+
+      if (timeLeft > 0) {
+        timeLeft = Math.max(0, timeLeft - dt);
+        regenTimer += dt;
+        if (regenTimer >= 2.2 && balls < 5) {
+          regenTimer = 0;
+          balls += 1;
+        }
+        updateHud();
+      }
+
+      if (flashTimer > 0) flashTimer = Math.max(0, flashTimer - dt);
+
+      for (const f of flakes) {
+        f.y += f.s * dt;
+        f.x += f.d * dt;
+        if (f.y > canvas.height) { f.y = -5; f.x = Math.random() * canvas.width; }
+        if (f.x < 0) f.x = canvas.width;
+        if (f.x > canvas.width) f.x = 0;
+      }
+
+      for (const t of targets) {
+        if (t.hit > 0) t.hit -= dt;
+        if (!t.active) {
+          t.cooldown -= dt;
+          if (t.cooldown <= 0) t.active = true;
+        }
+      }
+
+      for (let i = shots.length - 1; i >= 0; i--) {
+        const s = shots[i];
+        s.t += dt * 2.5;
+        if (s.t >= 1) {
+          let hitAny = false;
+          for (const t of targets) {
+            if (t.active && Math.hypot(s.tx - t.x, s.ty - (t.y - 8)) < t.r + 24) {
+              t.active = false;
+              t.cooldown = 1.6;
+              t.hit = 0.3;
+              score += 10;
+              hitAny = true;
+              if (score > bestScore) {
+                bestScore = score;
+                try { localStorage.setItem(STORAGE_KEY, String(bestScore)); } catch (_) {}
+              }
+            }
+          }
+          spawnSplash(s.tx, s.ty, hitAny ? "#ffd166" : "#ffffff");
+          playTone(hitAny ? 740 : 170, hitAny ? 0.14 : 0.09, hitAny ? "triangle" : "sine", 0.07);
+          if (hitAny) flashTimer = 0.25;
+          updateHud();
+          shots.splice(i, 1);
+        }
+      }
+
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const pt = particles[i];
+        pt.life -= dt;
+        pt.x += pt.vx * dt;
+        pt.y += pt.vy * dt;
+        pt.vy += 240 * dt;
+        if (pt.life <= 0) particles.splice(i, 1);
+      }
+
+      drawScene();
+      requestAnimationFrame(loop);
+    }
+
+    resetGame();
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
